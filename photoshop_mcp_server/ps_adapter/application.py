@@ -217,11 +217,16 @@ class PhotoshopApp:
         # closing it) without opening file_path.
         return self.app.open(file_path)
 
-    def execute_javascript(self, script):
+    def execute_javascript(self, script, *, retry_on_error=True):
         """Execute JavaScript code in Photoshop.
 
         Args:
             script (str): JavaScript code to execute.
+            retry_on_error (bool, optional): Whether to retry the script with
+                dialogs disabled or wrapped in ``try/catch`` after a COM error.
+                Pass ``False`` for scripts with side effects (such as actions
+                or external JSX files) that must not be replayed. Defaults to
+                ``True``.
 
         Returns:
             str: The result of the JavaScript execution, or ``None`` when the
@@ -270,6 +275,9 @@ class PhotoshopApp:
         except Exception as e:
             error_str = str(e)
             logger.error("Error executing JavaScript: %s", e)
+
+            if not retry_on_error:
+                return json.dumps({"error": error_str, "success": False})
 
             # For dialog-related COM errors, retry with dialogs disabled
             if "-2147212704" in error_str:
