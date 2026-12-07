@@ -1,5 +1,6 @@
 """Photoshop application adapter."""
 
+import json
 import traceback
 from typing import Optional
 
@@ -211,34 +212,21 @@ class PhotoshopApp:
             Document: The opened document.
 
         """
-        try:
-            if hasattr(self, "session"):
-                # Close any existing document
-                if (
-                    hasattr(self.session, "active_document")
-                    and self.session.active_document
-                ):
-                    try:
-                        self.session.active_document.close()
-                    except Exception:
-                        pass
-                # Create a new session with open action
-                self.session = Session(
-                    file_path=file_path, action="open", auto_close=False
-                )
-                # Return the active document
-                return self.session.active_document
-            else:
-                return self.app.open(file_path)
-        except Exception:
-            # Fallback to direct Application if Session fails
-            return self.app.open(file_path)
+        # Session(action="open") only runs its action inside a ``with`` block, so
+        # the previous session-based path returned the old active document (after
+        # closing it) without opening file_path.
+        return self.app.open(file_path)
 
-    def execute_javascript(self, script):
+    def execute_javascript(self, script, *, retry_on_error=True):
         """Execute JavaScript code in Photoshop.
 
         Args:
             script (str): JavaScript code to execute.
+            retry_on_error (bool, optional): Whether to retry the script with
+                dialogs disabled or wrapped in ``try/catch`` after a COM error.
+                Pass ``False`` for scripts with side effects (such as actions
+                or external JSX files) that must not be replayed. Defaults to
+                ``True``.
 
         Returns:
             str: The result of the JavaScript execution, or ``None`` when the
@@ -266,7 +254,8 @@ class PhotoshopApp:
             "if(typeof JSON==='undefined'){JSON={stringify:function(v){"
             "if(v===null)return'null';"
             "if(typeof v==='number'||typeof v==='boolean')return String(v);"
-            "if(typeof v==='string')return'\"'+v.replace(/\\\\/g,'\\\\\\\\').replace(/\"/g,'\\\\\"')+'\"';"
+            "if(typeof v==='string')return'\"'+v.replace(/\\\\/g,'\\\\\\\\').replace(/\"/g,'\\\\\"')"
+            ".replace(/\\n/g,'\\\\n').replace(/\\r/g,'\\\\r').replace(/\\t/g,'\\\\t')+'\"';"
             "if(v.constructor===Array){var a=[];for(var i=0;i<v.length;i++)"
             "a.push(JSON.stringify(v[i]));return'['+a.join(',')+']';}"
             "if(typeof v==='object'){var a=[];for(var k in v)if(v.hasOwnProperty(k))"
@@ -286,6 +275,9 @@ class PhotoshopApp:
         except Exception as e:
             error_str = str(e)
             logger.error("Error executing JavaScript: %s", e)
+
+            if not retry_on_error:
+                return json.dumps({"error": error_str, "success": False})
 
             # For dialog-related COM errors, retry with dialogs disabled
             if "-2147212704" in error_str:
@@ -326,12 +318,6 @@ class PhotoshopApp:
                     logger.error(
                         "All JavaScript execution attempts failed: %s", e_final
                     )
-                    return (
-                        '{"error": "'
-                        + str(e_final).replace('"', '\\"')
-                        + '", "success": false}'
-                    )
+                    return json.dumps({"error": str(e_final), "success": False})
 
-            return (
-                '{"error": "' + error_str.replace('"', '\\"') + '", "success": false}'
-            )
+            return json.dumps({"error": error_str, "success": False})
