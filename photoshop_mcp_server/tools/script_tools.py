@@ -153,6 +153,8 @@ def register(mcp):
         resolved = str(path.resolve())
         script = (
             "(function () {"
+            "var origDisplayDialogs = app.displayDialogs;"
+            "try {"
             "app.displayDialogs = DialogModes.NO;"
             f"var f = new File({json.dumps(resolved)});"
             "if (!f.exists) {"
@@ -160,11 +162,16 @@ def register(mcp):
             "}"
             "var result = $.evalFile(f);"
             "return result === undefined ? undefined : String(result);"
+            "} catch (e) {"
+            "return JSON.stringify({error: e.toString(), success: false});"
+            "} finally {"
+            "app.displayDialogs = origDisplayDialogs;"
+            "}"
             "})()"
         )
         try:
             ps_app = PhotoshopApp()
-            result = ps_app.execute_javascript(script)
+            result = ps_app.execute_javascript(script, retry_on_error=False)
         except Exception as e:
             return {"success": False, "file_path": resolved, "error": str(e)}
 

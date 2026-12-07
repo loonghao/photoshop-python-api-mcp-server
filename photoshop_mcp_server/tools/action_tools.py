@@ -120,22 +120,39 @@ def register(mcp):
         """
         script = (
             "(function () {"
+            "var origDisplayDialogs = app.displayDialogs;"
+            "var origPlaybackDisplayDialogs = app.playbackDisplayDialogs;"
+            "try {"
             "app.displayDialogs = DialogModes.NO;"
             "app.playbackDisplayDialogs = DialogModes.NO;"
             f"app.doAction({json.dumps(action_name)}, {json.dumps(action_set)});"
             "return JSON.stringify({played: true});"
+            "} catch (e) {"
+            "return JSON.stringify({error: e.toString(), success: false});"
+            "} finally {"
+            "app.displayDialogs = origDisplayDialogs;"
+            "app.playbackDisplayDialogs = origPlaybackDisplayDialogs;"
+            "}"
             "})()"
         )
         result = {"action_name": action_name, "action_set": action_set}
         try:
             ps_app = PhotoshopApp()
-            payload = _parse_payload(ps_app.execute_javascript(script))
+            payload = _parse_payload(
+                ps_app.execute_javascript(script, retry_on_error=False)
+            )
         except Exception as e:
             return {"success": False, **result, "error": str(e)}
 
         error_message = _failure(payload)
         if error_message is not None:
             return {"success": False, **result, "error": error_message}
+        if not (isinstance(payload, dict) and payload.get("played") is True):
+            return {
+                "success": False,
+                **result,
+                "error": f"Unexpected play_action result: {payload!r}",
+            }
         return {"success": True, **result}
 
     registered_tools.append(register_tool(mcp, play_action, "play_action"))
