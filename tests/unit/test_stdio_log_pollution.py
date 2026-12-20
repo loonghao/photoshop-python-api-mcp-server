@@ -13,9 +13,12 @@ import io
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from contextlib import redirect_stdout
 
 import pytest
@@ -289,41 +292,180 @@ _JSONRPC_TOOL_CALL = {
 }
 
 
+def _send_jsonrpc(stream, message: dict) -> None:
+    """Write one JSON-RPC frame and flush it immediately."""
+    stream.write(json.dumps(message) + "\n")
+    stream.flush()
+
+
+def _start_queue_reader(stream, target: queue.Queue[str | None]) -> threading.Thread:
+    """Forward lines from a pipe into a queue, terminating with ``None`` on EOF."""
+
+    def _read() -> None:
+        try:
+            for line in stream:
+                target.put(line)
+        finally:
+            target.put(None)
+
+    thread = threading.Thread(target=_read, daemon=True)
+    thread.start()
+    return thread
+
+
+def _start_line_collector(stream, lines: list[str]) -> threading.Thread:
+    """Drain a pipe on a background thread so it cannot fill and deadlock."""
+
+    def _collect() -> None:
+        for line in stream:
+            lines.append(line)
+
+    thread = threading.Thread(target=_collect, daemon=True)
+    thread.start()
+    return thread
+
+
+def _read_until_response(
+    stdout_queue: queue.Queue[str | None],
+    stdout_lines: list[str],
+    expected_id: int | None,
+    deadline: float,
+    stderr_lines: list[str],
+) -> dict | None:
+    """Collect stdout lines until ``expected_id`` arrives or stdout reaches EOF."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"timed out waiting for JSON-RPC id={expected_id!r}; "
+                f"stdout={stdout_lines!r}\nstderr:\n{''.join(stderr_lines)}"
+            )
+        try:
+            line = stdout_queue.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise AssertionError(
+                f"timed out waiting for JSON-RPC id={expected_id!r}; "
+                f"stdout={stdout_lines!r}\nstderr:\n{''.join(stderr_lines)}"
+            ) from exc
+
+        if line is None:
+            return None
+        if not line.strip():
+            continue
+
+        stdout_lines.append(line.rstrip("\r\n"))
+        if expected_id is None:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            # Leave corrupting bytes in stdout_lines so the purity assertion
+            # reports all of them together.
+            continue
+        if isinstance(parsed, dict) and parsed.get("id") == expected_id:
+            return parsed
+
+
 def test_stdio_session_stdout_is_pure_jsonrpc():
     """Every line on stdout during a real session is a valid JSON-RPC frame.
 
     The probe tool registers through the production ``register_tool`` path and
-    calls ``print`` internally, so a regression that restores print-to-stdout
-    anywhere in the tool path fails here rather than passing vacuously.
-    """
-    request = "\n".join(
-        json.dumps(message)
-        for message in (_JSONRPC_INITIALIZE, _JSONRPC_INITIALIZED, _JSONRPC_TOOL_CALL)
-    )
+    exercises logging and traceback capture, so a regression that restores
+    print-to-stdout anywhere in the tool path fails here rather than passing
+    vacuously.
 
+    Frames are sent step-by-step and ``stdin`` stays open until the
+    ``tools/call`` response arrives. Sending all frames in one shot via
+    ``subprocess.run(input=...)`` closes ``stdin`` immediately, which lets
+    ``mcp.server.lowlevel.Server.run`` cancel the in-flight ``tools/call``
+    handler on EOF before it can respond.
+    """
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     # Keep the child off any inherited logging configuration.
     env.pop(logging_config.ENV_LOG_FILE, None)
     env[logging_config.ENV_LOG_LEVEL] = "DEBUG"
 
-    completed = subprocess.run(
+    deadline = time.monotonic() + 120
+    stdout_queue: queue.Queue[str | None] = queue.Queue()
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    proc = subprocess.Popen(
         [sys.executable, "-c", _STDIO_DRIVER],
-        input=request + "\n",
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         env=env,
-        timeout=120,
     )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
 
-    stdout_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    stdout_thread = _start_queue_reader(proc.stdout, stdout_queue)
+    stderr_thread = _start_line_collector(proc.stderr, stderr_lines)
+
+    try:
+        try:
+            _send_jsonrpc(proc.stdin, _JSONRPC_INITIALIZE)
+            init_response = _read_until_response(
+                stdout_queue,
+                stdout_lines,
+                expected_id=1,
+                deadline=deadline,
+                stderr_lines=stderr_lines,
+            )
+            if init_response is not None:
+                _send_jsonrpc(proc.stdin, _JSONRPC_INITIALIZED)
+                _send_jsonrpc(proc.stdin, _JSONRPC_TOOL_CALL)
+                _read_until_response(
+                    stdout_queue,
+                    stdout_lines,
+                    expected_id=2,
+                    deadline=deadline,
+                    stderr_lines=stderr_lines,
+                )
+        except OSError:
+            # Child exited early; drain below so assertions report stdout/stderr.
+            pass
+        finally:
+            if not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        # Drain any trailing stdout emitted during shutdown before validating.
+        _read_until_response(
+            stdout_queue,
+            stdout_lines,
+            expected_id=None,
+            deadline=deadline,
+            stderr_lines=stderr_lines,
+        )
+        remaining = max(deadline - time.monotonic(), 0.0)
+        proc.wait(timeout=remaining)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        stdout_thread.join(timeout=5)
+        stderr_thread.join(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+
+    stderr_text = "".join(stderr_lines)
 
     # The session must have produced frames at all, otherwise the test below
     # would trivially pass on an empty stream.
-    assert stdout_lines, (
-        "stdio session produced no stdout; stderr was:\n" + completed.stderr
-    )
+    assert stdout_lines, "stdio session produced no stdout; stderr was:\n" + stderr_text
 
     non_json = []
     for line in stdout_lines:
@@ -347,6 +489,8 @@ def test_stdio_session_stdout_is_pure_jsonrpc():
     assert tool_response is not None, (
         "tools/call did not reach the probe tool; responses were: "
         + repr(responses)[:2000]
+        + "\nstderr:\n"
+        + stderr_text
     )
     payload = json.loads(tool_response["result"]["content"][0]["text"])
     assert payload["echo"] == "pollute"
