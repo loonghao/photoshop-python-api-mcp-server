@@ -349,6 +349,9 @@ def _read_until_response(
             ) from exc
 
         if line is None:
+            # Re-enqueue EOF so subsequent reads and drains return immediately
+            # instead of blocking until the deadline.
+            stdout_queue.put(None)
             return None
         if not line.strip():
             continue
@@ -502,3 +505,64 @@ def test_stdio_session_reports_no_stdout_logging():
     register_tool  # ensure the registry import path is exercised
     assert not _has_stdout_handler(logging.getLogger(LOGGER_NAME))
     assert not _has_stdout_handler(logging.getLogger())
+
+
+@pytest.mark.parametrize(
+    ("stream_text", "expected_first", "expected_lines"),
+    [
+        ("", None, []),
+        ("stray output\n", None, ["stray output"]),
+        (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}) + "\nstray output\n",
+            {"jsonrpc": "2.0", "id": 1, "result": {}},
+            [json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), "stray output"],
+        ),
+    ],
+)
+def test_read_until_response_returns_immediately_after_early_eof(
+    stream_text: str,
+    expected_first: dict | None,
+    expected_lines: list[str],
+):
+    """Repeated reads after an early EOF return ``None`` without timing out."""
+    stdout_queue: queue.Queue[str | None] = queue.Queue()
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    deadline = time.monotonic() + 5.0
+
+    reader = _start_queue_reader(io.StringIO(stream_text), stdout_queue)
+    try:
+        start = time.monotonic()
+        first = _read_until_response(
+            stdout_queue,
+            stdout_lines,
+            expected_id=1,
+            deadline=deadline,
+            stderr_lines=stderr_lines,
+        )
+        assert first == expected_first
+
+        if first is not None:
+            second = _read_until_response(
+                stdout_queue,
+                stdout_lines,
+                expected_id=2,
+                deadline=deadline,
+                stderr_lines=stderr_lines,
+            )
+            assert second is None
+
+        drained = _read_until_response(
+            stdout_queue,
+            stdout_lines,
+            expected_id=None,
+            deadline=deadline,
+            stderr_lines=stderr_lines,
+        )
+        elapsed = time.monotonic() - start
+    finally:
+        reader.join(timeout=2)
+
+    assert drained is None
+    assert elapsed < 2.0
+    assert stdout_lines == expected_lines
